@@ -12,7 +12,7 @@ Standard public Windows `pdfium.dll` distributions only ship PDFium's CPU **AGG*
 - Bundled third-party attribution notices in `licenses/` (including `pdfium.txt` and `skia.txt`)
 
 ## How to Build Your Own Copy
-1. Fork this repository (or use **Actions** directly if you are the repo owner).
+1. Fork this repository.
 2. Open **Actions → Build PDFium (Skia) → Run workflow**.
 3. Choose `target_cpu` (`x64`, `arm64`, or `both`), `enable_v8`, and `keep_agg_fallback`.
 4. Download the generated zip from **Artifacts** (contains `bin/pdfium.dll`, `lib/pdfium.dll.lib`, `include/`, `args.gn`, and `licenses/`).
