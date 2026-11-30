@@ -95,7 +95,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -136,17 +136,31 @@ jobs:
           )
           cfg_path.write_text(cfg, encoding="utf-8", newline="\n")
 
-          # 3. Record Skia's BSD-3-Clause license inside staging/licenses/.
+          # 3. Record Skia, libyuv, and brotli licenses inside staging/licenses/.
           lic_path = Path("steps/08-licenses.sh")
           lic = lic_path.read_text(encoding="utf-8")
           ft_case = "    freetype|fx_freetype)"
           assert ft_case in lic, "Unexpected steps/08-licenses.sh structure"
-          lic = lic.replace(
-              ft_case,
-              '    skia)\n      if [ -f "$SOURCE_DIR/third_party/skia/LICENSE" ]; then\n        cp "$SOURCE_DIR/third_party/skia/LICENSE" "$OUTPUT_DIR/skia.txt"\n      fi\n      ;;\n'
-              + ft_case,
-              1,
+          extra_cases = (
+              '    skia)\n'
+              '      if [ -f "$SOURCE_DIR/third_party/skia/LICENSE" ]; then\n'
+              '        cp "$SOURCE_DIR/third_party/skia/LICENSE" "$OUTPUT_DIR/skia.txt"\n'
+              '      fi\n'
+              '      ;;\n'
+              '    libyuv)\n'
+              '      if [ -f "$SOURCE_DIR/third_party/libyuv/LICENSE" ]; then\n'
+              '        cp "$SOURCE_DIR/third_party/libyuv/LICENSE" "$OUTPUT_DIR/libyuv.txt"\n'
+              '      fi\n'
+              '      ;;\n'
+              '    brotli)\n'
+              '      if [ -f "$SOURCE_DIR/third_party/brotli/LICENSE" ]; then\n'
+              '        cp "$SOURCE_DIR/third_party/brotli/LICENSE" "$OUTPUT_DIR/brotli.txt"\n'
+              '      elif [ -f "$SOURCE_DIR/third_party/brotli/src/LICENSE" ]; then\n'
+              '        cp "$SOURCE_DIR/third_party/brotli/src/LICENSE" "$OUTPUT_DIR/brotli.txt"\n'
+              '      fi\n'
+              '      ;;\n'
           )
+          lic = lic.replace(ft_case, extra_cases + ft_case, 1)
           lic_path.write_text(lic, encoding="utf-8", newline="\n")
           EOF
 
