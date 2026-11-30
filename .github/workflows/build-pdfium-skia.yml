@@ -27,10 +27,10 @@ on:
         required: false
         default: true
       pdfium_branch:
-        description: Upstream PDFium Git branch
+        description: Upstream PDFium Git branch ('latest' resolves newest chromium/* branch)
         type: string
         required: false
-        default: main
+        default: latest
       upstream_ref:
         description: Ref of bblanchon/pdfium-binaries to reuse patches and build steps from
         type: string
@@ -56,7 +56,6 @@ jobs:
         shell: bash
         working-directory: pdfium-binaries
     env:
-      PDFium_BRANCH: ${{ inputs.pdfium_branch }}
       PDFium_IS_DEBUG: false
       PDFium_TARGET_OS: win
       PDFium_TARGET_CPU: ${{ matrix.cpu }}
@@ -66,10 +65,20 @@ jobs:
       PDFium_BUILD_TYPE: shared
 
     steps:
-      - name: Initialize artifact name
+      - name: Initialize build configuration
         id: init
         working-directory: ${{ github.workspace }}
+        env:
+          INPUT_PDFIUM_BRANCH: ${{ inputs.pdfium_branch }}
         run: |
+          BRANCH="${INPUT_PDFIUM_BRANCH:-latest}"
+          if [ -z "$BRANCH" ] || [ "$BRANCH" == "latest" ]; then
+            BRANCH=$(git ls-remote --sort version:refname --refs https://pdfium.googlesource.com/pdfium.git 'chromium/*' | tail -n 1 | cut -d/ -f3-4)
+            test -n "$BRANCH"
+          fi
+          echo "PDFium_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          echo "PDFium branch: \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+
           ARTIFACT="pdfium-skia"
           if [ "$PDFium_ENABLE_V8" == "true" ]; then
             ARTIFACT="${ARTIFACT}-v8"
