@@ -1,0 +1,249 @@
+# Standalone GitHub Actions workflow to compile Windows pdfium.dll with Chromium's Skia backend
+# (and optional V8/XFA + AGG fallback). Zero proprietary DAGA PDF code is touched or required:
+# you can run this either here or copied as `.github/workflows/build-pdfium-skia.yml` inside a
+# dedicated public GitHub repository (public repos get unlimited free Windows CI minutes).
+
+name: Build PDFium (Skia)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_cpu:
+        description: Target Windows architecture
+        type: choice
+        default: x64
+        options:
+          - x64
+          - arm64
+          - both
+      enable_v8:
+        description: Enable V8 JavaScript engine and XFA forms
+        type: boolean
+        required: false
+        default: true
+      keep_agg_fallback:
+        description: Keep AGG compiled alongside Skia (FPDF_InitLibrary still defaults to Skia)
+        type: boolean
+        required: false
+        default: true
+      pdfium_branch:
+        description: Upstream PDFium Git branch
+        type: string
+        required: false
+        default: main
+      upstream_ref:
+        description: Ref of bblanchon/pdfium-binaries to reuse patches and build steps from
+        type: string
+        required: false
+        default: master
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build Windows ${{ matrix.cpu }} (Skia)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: ${{ fromJson(inputs.target_cpu == 'both' && '["x64","arm64"]' || format('["{0}"]', inputs.target_cpu)) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: pdfium-binaries
+    env:
+      PDFium_BRANCH: ${{ inputs.pdfium_branch }}
+      PDFium_IS_DEBUG: false
+      PDFium_TARGET_OS: win
+      PDFium_TARGET_CPU: ${{ matrix.cpu }}
+      PDFium_CURRENT_CPU: x64
+      PDFium_ENABLE_V8: ${{ inputs.enable_v8 }}
+      PDFium_USE_AGG: ${{ inputs.keep_agg_fallback }}
+      PDFium_BUILD_TYPE: shared
+
+    steps:
+      - name: Initialize artifact name
+        id: init
+        working-directory: ${{ github.workspace }}
+        run: |
+          ARTIFACT="pdfium-skia"
+          if [ "$PDFium_ENABLE_V8" == "true" ]; then
+            ARTIFACT="${ARTIFACT}-v8"
+          fi
+          ARTIFACT="${ARTIFACT}-win-${PDFium_TARGET_CPU}"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout bblanchon/pdfium-binaries build harness
+        uses: actions/checkout@v6
+        with:
+          repository: bblanchon/pdfium-binaries
+          ref: ${{ inputs.upstream_ref }}
+          path: pdfium-binaries
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Patch upstream build scripts for Skia support
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+
+          # 1. Ensure third_party/skia is checked out even when enable_v8=false uses minimal config.
+          checkout_path = Path("steps/02-checkout.sh")
+          checkout = checkout_path.read_text(encoding="utf-8")
+          minimal_line = '--custom-var "checkout_configuration=minimal"'
+          assert minimal_line in checkout, "Unexpected steps/02-checkout.sh structure"
+          checkout = checkout.replace(
+              minimal_line,
+              minimal_line + '\n     --custom-var "checkout_skia=True"',
+              1,
+          )
+          checkout_path.write_text(checkout, encoding="utf-8", newline="\n")
+
+          # 2. Inject pdf_use_skia = true and configurable pdf_use_agg into args.gn generation.
+          cfg_path = Path("steps/05-configure.sh")
+          cfg = cfg_path.read_text(encoding="utf-8")
+          v8_env_line = "ENABLE_V8=${PDFium_ENABLE_V8:-false}"
+          assert v8_env_line in cfg, "Unexpected steps/05-configure.sh header"
+          cfg = cfg.replace(
+              v8_env_line,
+              v8_env_line + "\nUSE_AGG=${PDFium_USE_AGG:-true}",
+              1,
+          )
+          pa_line = '  echo "pdf_use_partition_alloc = false"'
+          assert pa_line in cfg, "Unexpected steps/05-configure.sh args block"
+          cfg = cfg.replace(
+              pa_line,
+              pa_line
+              + '\n  echo "pdf_use_skia = true"\n  echo "pdf_use_agg = $USE_AGG"',
+              1,
+          )
+          cfg_path.write_text(cfg, encoding="utf-8", newline="\n")
+
+          # 3. Record Skia's BSD-3-Clause license inside staging/licenses/.
+          lic_path = Path("steps/08-licenses.sh")
+          lic = lic_path.read_text(encoding="utf-8")
+          ft_case = "    freetype|fx_freetype)"
+          assert ft_case in lic, "Unexpected steps/08-licenses.sh structure"
+          lic = lic.replace(
+              ft_case,
+              '    skia)\n      if [ -f "$SOURCE_DIR/third_party/skia/LICENSE" ]; then\n        cp "$SOURCE_DIR/third_party/skia/LICENSE" "$OUTPUT_DIR/skia.txt"\n      fi\n      ;;\n'
+              + ft_case,
+              1,
+          )
+          lic_path.write_text(lic, encoding="utf-8", newline="\n")
+          EOF
+
+      - name: Set environment variables
+        run: steps/00-environment.sh
+
+      - name: Install toolchain and Windows SDK
+        run: steps/01-install.sh
+
+      - name: Checkout PDFium and Skia sources
+        run: steps/02-checkout.sh
+        timeout-minutes: 25
+
+      - name: Apply PDFium shared library and Windows patches
+        run: steps/03-patch.sh
+
+      - name: Install extras
+        run: steps/04-install-extras.sh
+
+      - name: Configure GN build with Skia enabled
+        run: |
+          steps/05-configure.sh
+          {
+            echo "## Build Configuration (\`args.gn\`)"
+            echo ""
+            echo '```gn'
+            cat pdfium/out/args.gn
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile pdfium.dll with Ninja
+        run: steps/06-build.sh
+
+      - name: Stage binary, headers, and import library
+        run: steps/07-stage.sh
+
+      - name: Collect third-party licenses
+        run: |
+          steps/08-licenses.sh
+          if [ -f "pdfium/third_party/skia/LICENSE" ] && [ ! -f "staging/licenses/skia.txt" ]; then
+            cp "pdfium/third_party/skia/LICENSE" "staging/licenses/skia.txt"
+          fi
+
+      - name: Smoke-test compiled pdfium.dll
+        run: steps/09-test.sh
+
+      - name: Verify Skia exports in pdfium.dll
+        run: |
+          python - <<'EOF'
+          import os
+          import struct
+          from pathlib import Path
+
+          dll_path = Path("staging/bin/pdfium.dll")
+          assert dll_path.is_file(), f"Missing {dll_path}"
+          data = dll_path.read_bytes()
+
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe_off:pe_off + 4] == b"PE\x00\x00", "Invalid PE signature"
+          num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+          opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+          opt_off = pe_off + 24
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          dd_off = opt_off + (112 if magic == 0x20B else 96)
+          export_rva = struct.unpack_from("<I", data, dd_off)[0]
+          assert export_rva != 0, "pdfium.dll has no PE export table"
+
+          sections = []
+          sec_off = opt_off + opt_size
+          for i in range(num_sections):
+              off = sec_off + i * 40
+              vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
+              sections.append((vaddr, max(vsize, rsize), rptr))
+
+          def rva_to_off(rva: int) -> int:
+              for vaddr, span, rptr in sections:
+                  if vaddr <= rva < vaddr + span:
+                      return rptr + (rva - vaddr)
+              raise ValueError(f"Unmapped RVA 0x{rva:X}")
+
+          exp_off = rva_to_off(export_rva)
+          num_names, _, name_rvas_rva, _ = struct.unpack_from("<IIII", data, exp_off + 24)
+          name_table_off = rva_to_off(name_rvas_rva)
+          exports = set()
+          for i in range(num_names):
+              nrva = struct.unpack_from("<I", data, name_table_off + i * 4)[0]
+              noff = rva_to_off(nrva)
+              end = data.index(b"\x00", noff)
+              exports.add(data[noff:end].decode("ascii", errors="replace"))
+
+          for required in ("FPDF_InitLibrary", "FPDF_RenderPageBitmap", "FPDF_RenderPageSkia"):
+              assert required in exports, f"Required export missing from pdfium.dll: {required}"
+
+          size_mb = dll_path.stat().st_size / (1024 * 1024)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"\n### Verified Binary\n"
+                      f"- File: `{dll_path}` ({size_mb:.2f} MB)\n"
+                      f"- Exported symbols: `{len(exports)}` (confirmed `FPDF_RenderPageSkia`)\n"
+                  )
+          EOF
+
+      - name: Upload downloadable Skia PDFium artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.init.outputs.artifact }}
+          path: pdfium-binaries/staging/
